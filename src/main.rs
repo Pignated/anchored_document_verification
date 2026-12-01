@@ -1,9 +1,17 @@
-use std::{fmt, str::FromStr};
+use std::{
+    fmt,
+    fs::File,
+    io::{self, BufRead, BufReader},
+    path::PathBuf,
+    str::FromStr,
+};
 
 use alloy::{
     hex::FromHexError,
-    primitives::{Address, address},
+    network::{EthereumWallet, ReceiptResponse},
+    primitives::{Address, B256, Keccak256, address},
     providers::{Provider, ProviderBuilder},
+    signers::local::{LocalSignerError, PrivateKeySigner},
     sol,
 };
 use clap::{
@@ -12,16 +20,8 @@ use clap::{
     value_parser,
 };
 
-// sol!(
-//     #![sol(all_derives)]
-//     #[sol(rpc)]
-//     interface IFileReg {
-//         enum HashType {RawFileHash, MerkleRoot}
-//         event AnchorRecord(address indexed user, bytes32 indexed hashValue, HashType recordType, uint256 timestamp);
-//         event PermissionChanged(address indexed user, bool allowed);
-//
-//     }
-// );
+use crate::json_parser::merklize_json;
+mod json_parser;
 sol!(
     #[sol(rpc)]
     "foundry/src/FileRegistry.sol"
@@ -41,19 +41,13 @@ fn parse_user_address(input: &str) -> Result<Address, FromHexError> {
     let clean_input = input.trim();
     Address::from_str(clean_input)
 }
+fn parse_private_key(input: &str) -> Result<PrivateKeySigner, LocalSignerError> {
+    let clean_input = input.trim();
+    PrivateKeySigner::from_str(clean_input)
+}
 
 #[tokio::main]
 async fn main() -> Result<(), ()> {
-    let connection_string = "http://127.0.0.1:8545";
-    let provider = match ProviderBuilder::new().connect(connection_string).await {
-        Ok(p) => p,
-        Err(_) => {
-            eprintln!("Couldn't connect to {connection_string}");
-            return Err(());
-        }
-    };
-    let contract_addr: Address = address!("0x2279B7A0a67DB372996a5FaB50D91eAA73d2eBe6");
-    let contract = FileRegister::new(contract_addr, provider.clone());
     let cmd = Command::new("filever")
         .bin_name("filever")
         .subcommand(
@@ -112,18 +106,28 @@ async fn main() -> Result<(), ()> {
                     ),
                 )
                 .arg(
-                    Arg::new("upload_addr")
-                        .short('a')
-                        .long("addr")
-                        .alias("address")
+                    Arg::new("priv_key")
+                        .short('k')
+                        .long("private-key")
+                        .alias("pk")
                         .value_parser(ValueParser::string())
-                        .help("Uploader's address")
-                        .required(false),
+                        .help("Uploader's private key")
+                        .global(true),
                 ),
         );
     let matches = cmd.get_matches();
     match matches.subcommand() {
         Some(("search", search_matches)) => {
+            let connection_string = "http://127.0.0.1:8545";
+            let provider = match ProviderBuilder::new().connect(connection_string).await {
+                Ok(p) => p,
+                Err(_) => {
+                    eprintln!("Couldn't connect to {connection_string}");
+                    return Err(());
+                }
+            };
+            let contract_addr: Address = address!("0x5FbDB2315678afecb367f032d93F642f64180aa3");
+            let contract = FileRegister::new(contract_addr, provider.clone());
             let mut filter = contract.AnchorRecord_filter();
             if let Some(address) = search_matches.get_one::<String>("address") {
                 match parse_user_address(address) {
@@ -198,6 +202,148 @@ async fn main() -> Result<(), ()> {
                     }
                 }
             }
+        }
+
+        Some(("upload", upload_matches)) => {
+            let private_key: PrivateKeySigner;
+            if let Some(upload_pk_str) = upload_matches.get_one::<String>("priv_key") {
+                match parse_private_key(upload_pk_str) {
+                    Ok(key) => {
+                        private_key = key;
+                    }
+                    Err(e) => {
+                        eprintln!("Problem reading in private key: {e}");
+                        return Err(());
+                    }
+                }
+            } else {
+                eprintln!("Missing uploader private key");
+                return Err(());
+            }
+            let (hash, record_type) = match upload_matches.subcommand() {
+                Some(("file", file_matches)) => {
+                    if let Some(filepath) = file_matches.get_one::<PathBuf>("filepath") {
+                        if let Ok(file) = File::open(filepath) {
+                            let mut reader = BufReader::new(file);
+                            let mut hasher = Keccak256::new();
+                            let hash_result: io::Result<B256> = (|| {
+                                loop {
+                                    match reader.fill_buf() {
+                                        Ok([]) => break,
+                                        Ok(chunk) => {
+                                            hasher.update(chunk);
+                                            let len = chunk.len();
+                                            reader.consume(len);
+                                        }
+                                        Err(e) => return Err(e),
+                                    }
+                                }
+                                Ok(hasher.finalize())
+                            })();
+                            match hash_result {
+                                Err(_) => {
+                                    eprintln!("File read error");
+                                    return Err(());
+                                }
+                                Ok(hash) => (hash, FileRegister::HashType::RawFileHash),
+                            }
+                        } else {
+                            eprintln!("File not found");
+                            return Err(());
+                        }
+                    } else {
+                        eprintln!("File not given");
+                        return Err(());
+                    }
+                }
+                Some(("merkle", merkle_matches)) => {
+                    match merkle_matches.get_one::<PathBuf>("filepath") {
+                        Some(filepath) => {
+                            //TODO Add error printing for the different merklize_json errors
+                            let merkle_hash = match merklize_json(filepath) {
+                                Ok(hash) => hash,
+                                Err(_) => return Err(()),
+                            };
+                            (merkle_hash, FileRegister::HashType::MerkleRoot)
+                        }
+                        None => return Err(()),
+                    }
+                }
+                Some((_, _)) | None => {
+                    eprintln!("Must use either file or merkle subcommand!!");
+                    return Err(());
+                }
+            };
+            let connection_string = "http://127.0.0.1:8545";
+            let wallet = EthereumWallet::from(private_key.clone());
+            let provider = match ProviderBuilder::new()
+                .wallet(wallet)
+                .connect(connection_string)
+                .await
+            {
+                Ok(p) => p,
+                Err(_) => {
+                    eprintln!("Couldn't connect to {connection_string}");
+                    return Err(());
+                }
+            };
+            let contract_addr: Address = address!("0x5FbDB2315678afecb367f032d93F642f64180aa3");
+            let contract = FileRegister::new(contract_addr, provider.clone());
+            let cost = match contract.getCost().call().await {
+                Ok(c) => c,
+                Err(_) => {
+                    eprintln!("Failed getting the cost of the requested transaction");
+                    return Err(());
+                }
+            };
+            println!("Signer addr: {}", private_key.address());
+            let transaction = match record_type {
+                FileRegister::HashType::RawFileHash => {
+                    match contract
+                        .uploadHash(hash)
+                        .value(cost)
+                        .from(private_key.address())
+                        .send()
+                        .await
+                    {
+                        Ok(tx) => tx,
+                        Err(_) => {
+                            //TODO add better error handling here
+                            eprintln!("Transaction failed");
+                            return Err(());
+                        }
+                    }
+                }
+                FileRegister::HashType::MerkleRoot => {
+                    match contract
+                        .uploadRoot(hash)
+                        .value(cost)
+                        .from(private_key.address())
+                        .send()
+                        .await
+                    {
+                        Ok(tx) => tx,
+                        Err(e) => {
+                            //TODO add better error handling here
+                            eprintln!("Transaction failed: {e}");
+                            return Err(());
+                        }
+                    }
+                }
+                FileRegister::HashType::__Invalid => {
+                    eprintln!("HashType not correctly set");
+                    return Err(());
+                }
+            };
+
+            let receipt = match transaction.get_receipt().await {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("Transaction failed while waiting for receipt: {e}");
+                    return Err(());
+                }
+            };
+            println!("Transaction confirmed: {}", receipt.transaction_hash());
         }
         Some((_, _)) => {
             println!("rip");
