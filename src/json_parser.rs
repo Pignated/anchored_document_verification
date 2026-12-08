@@ -3,6 +3,7 @@ use std::fs;
 use std::path::Path;
 
 use alloy::primitives::{FixedBytes, keccak256};
+use rand::Rng;
 use rs_merkle::{Hasher, MerkleTree};
 use serde_json::Value;
 
@@ -13,7 +14,7 @@ pub enum JsonParserErrors {
     SerializationError,
 }
 
-pub fn merklize_json(path: impl AsRef<Path>) -> Result<FixedBytes<32>, JsonParserErrors> {
+pub fn merklize_json(path: impl AsRef<Path>) -> Result<MerkleData, JsonParserErrors> {
     let path = path.as_ref();
     if path.extension() != Some(OsStr::new("json")) {
         return Err(JsonParserErrors::FileMustBeJson);
@@ -30,19 +31,35 @@ pub fn merklize_json(path: impl AsRef<Path>) -> Result<FixedBytes<32>, JsonParse
         Ok(json) => json,
         Err(_) => return Err(JsonParserErrors::SerializationError),
     };
-
     let mut data = Vec::<String>::new();
+    let mut rng = rand::rng();
     flatten_json(&json, String::new(), &mut data);
+    let mut salts: Vec<[u8; 32]> = Vec::with_capacity(data.len());
     let leaves: Vec<[u8; 32]> = data
         .iter()
-        .map(|item| AlloyKeccak256::hash(item.as_bytes()))
+        .map(|item| {
+            let mut salt = [0u8; 32];
+            rng.fill_bytes(&mut salt);
+            salts.push(salt);
+            let mut payload = Vec::with_capacity(item.len() + 32);
+            payload.extend_from_slice(item.as_bytes());
+            payload.extend_from_slice(&salt);
+            AlloyKeccak256::hash(item.as_bytes())
+        })
         .collect();
     let merkle_tree = MerkleTree::<AlloyKeccak256>::from_leaves(&leaves);
-    let merkle_root = match merkle_tree.root() {
+    let root = match merkle_tree.root() {
         Some(root) => root,
         None => return Err(JsonParserErrors::SerializationError),
     };
-    Ok(FixedBytes::from(merkle_root))
+    let merkle_data = MerkleData {
+        leaves_bytes: leaves.into_iter().map(FixedBytes::from).collect(),
+        leaves_strings: data,
+        salts: salts.into_iter().map(FixedBytes::from).collect(),
+        root: FixedBytes::from(root),
+        tree: merkle_tree,
+    };
+    return Ok(merkle_data);
 }
 
 pub fn flatten_json(value: &Value, current_path: String, leaves: &mut Vec<String>) {
@@ -68,6 +85,14 @@ pub fn flatten_json(value: &Value, current_path: String, leaves: &mut Vec<String
             leaves.push(finalized_str);
         }
     }
+}
+
+pub struct MerkleData {
+    pub root: FixedBytes<32>,
+    pub leaves_strings: Vec<String>,
+    pub leaves_bytes: Vec<FixedBytes<32>>,
+    pub salts: Vec<FixedBytes<32>>,
+    pub tree: MerkleTree<AlloyKeccak256>,
 }
 
 #[derive(Clone)]

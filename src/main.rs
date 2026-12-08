@@ -9,19 +9,20 @@ use std::{
 use alloy::{
     hex::FromHexError,
     network::{EthereumWallet, ReceiptResponse},
-    primitives::{Address, B256, Keccak256, address},
+    primitives::{Address, B256, FixedBytes, Keccak256, address},
     providers::{Provider, ProviderBuilder},
     signers::local::{LocalSignerError, PrivateKeySigner},
     sol,
 };
 use clap::{
     Arg, ArgAction, Command, arg,
-    builder::{RangedU64ValueParser, ValueParser},
+    builder::{RangedI64ValueParser, RangedU64ValueParser, ValueParser},
     value_parser,
 };
 
-use crate::json_parser::merklize_json;
+use crate::json_parser::{MerkleData, merklize_json};
 mod json_parser;
+mod verification;
 sol!(
     #[sol(rpc)]
     "foundry/src/FileRegistry.sol"
@@ -36,7 +37,10 @@ impl fmt::Debug for FileRegister::HashType {
         }
     }
 }
-
+pub enum UploadData {
+    Merkle(MerkleData),
+    File(FixedBytes<32>),
+}
 fn parse_user_address(input: &str) -> Result<Address, FromHexError> {
     let clean_input = input.trim();
     Address::from_str(clean_input)
@@ -113,6 +117,41 @@ async fn main() -> Result<(), ()> {
                         .value_parser(ValueParser::string())
                         .help("Uploader's private key")
                         .global(true),
+                ),
+        )
+        .subcommand(
+            Command::new("proof")
+                .subcommand(
+                    Command::new("verify").arg(
+                        Arg::new("file")
+                            .short('f')
+                            .long("file")
+                            .required(true)
+                            .help("Proof file to verify"),
+                    ),
+                )
+                .subcommand(
+                    Command::new("generate")
+                        .arg(
+                            Arg::new("file")
+                                .short('f')
+                                .long("file")
+                                .required(true)
+                                .help("File from which to generate proof"),
+                        )
+                        .arg(
+                            Arg::new("target")
+                                .short('t')
+                                .long("target")
+                                .required(true)
+                                .help("Key to create the proof on"),
+                        )
+                        .arg(
+                            Arg::new("out")
+                                .short('o')
+                                .long("out")
+                                .help("File to output the proof into"),
+                        ),
                 ),
         );
     let matches = cmd.get_matches();
@@ -220,7 +259,7 @@ async fn main() -> Result<(), ()> {
                 eprintln!("Missing uploader private key");
                 return Err(());
             }
-            let (hash, record_type) = match upload_matches.subcommand() {
+            let upload_data = match upload_matches.subcommand() {
                 Some(("file", file_matches)) => {
                     if let Some(filepath) = file_matches.get_one::<PathBuf>("filepath") {
                         if let Ok(file) = File::open(filepath) {
@@ -245,7 +284,7 @@ async fn main() -> Result<(), ()> {
                                     eprintln!("File read error");
                                     return Err(());
                                 }
-                                Ok(hash) => (hash, FileRegister::HashType::RawFileHash),
+                                Ok(hash) => UploadData::File(hash),
                             }
                         } else {
                             eprintln!("File not found");
@@ -260,11 +299,12 @@ async fn main() -> Result<(), ()> {
                     match merkle_matches.get_one::<PathBuf>("filepath") {
                         Some(filepath) => {
                             //TODO Add error printing for the different merklize_json errors
-                            let merkle_hash = match merklize_json(filepath) {
-                                Ok(hash) => hash,
+
+                            let merkle_data = match merklize_json(filepath) {
+                                Ok(data) => data,
                                 Err(_) => return Err(()),
                             };
-                            (merkle_hash, FileRegister::HashType::MerkleRoot)
+                            UploadData::Merkle(merkle_data)
                         }
                         None => return Err(()),
                     }
@@ -297,10 +337,10 @@ async fn main() -> Result<(), ()> {
                 }
             };
             println!("Signer addr: {}", private_key.address());
-            let transaction = match record_type {
-                FileRegister::HashType::RawFileHash => {
+            let transaction = match upload_data {
+                UploadData::File(file_hash) => {
                     match contract
-                        .uploadHash(hash)
+                        .uploadHash(file_hash)
                         .value(cost)
                         .from(private_key.address())
                         .send()
@@ -314,9 +354,9 @@ async fn main() -> Result<(), ()> {
                         }
                     }
                 }
-                FileRegister::HashType::MerkleRoot => {
+                UploadData::Merkle(merkle_data) => {
                     match contract
-                        .uploadRoot(hash)
+                        .uploadRoot(merkle_data.root)
                         .value(cost)
                         .from(private_key.address())
                         .send()
@@ -330,10 +370,6 @@ async fn main() -> Result<(), ()> {
                         }
                     }
                 }
-                FileRegister::HashType::__Invalid => {
-                    eprintln!("HashType not correctly set");
-                    return Err(());
-                }
             };
 
             let receipt = match transaction.get_receipt().await {
@@ -345,6 +381,14 @@ async fn main() -> Result<(), ()> {
             };
             println!("Transaction confirmed: {}", receipt.transaction_hash());
         }
+        Some(("proof", proof_matches)) => match proof_matches.subcommand() {
+            Some(("verify", verify_matches)) => {}
+            Some(("generate", generate_matches)) => {}
+            Some((_, _)) | None => {
+                eprintln!("proof must be followed by subcommand verify or generate");
+                return Err(());
+            }
+        },
         Some((_, _)) => {
             println!("rip");
         }
