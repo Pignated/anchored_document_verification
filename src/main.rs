@@ -1,8 +1,8 @@
 use std::{
     fmt,
     fs::File,
-    io::{self, BufRead, BufReader},
-    path::PathBuf,
+    io::{self, BufRead, BufReader, ErrorKind, Write},
+    path::{Path, PathBuf},
     str::FromStr,
 };
 
@@ -16,9 +16,10 @@ use alloy::{
 };
 use clap::{
     Arg, ArgAction, Command, arg,
-    builder::{RangedI64ValueParser, RangedU64ValueParser, ValueParser},
+    builder::{RangedU64ValueParser, ValueParser},
     value_parser,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::json_parser::{MerkleData, merklize_json};
 mod json_parser;
@@ -28,19 +29,6 @@ sol!(
     "foundry/src/FileRegistry.sol"
 );
 
-impl fmt::Debug for FileRegister::HashType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            FileRegister::HashType::MerkleRoot => write!(f, "Merkle Root"),
-            FileRegister::HashType::RawFileHash => write!(f, "File Hash"),
-            FileRegister::HashType::__Invalid => write!(f, "Invalid"),
-        }
-    }
-}
-pub enum UploadData {
-    Merkle(MerkleData),
-    File(FixedBytes<32>),
-}
 fn parse_user_address(input: &str) -> Result<Address, FromHexError> {
     let clean_input = input.trim();
     Address::from_str(clean_input)
@@ -53,6 +41,8 @@ fn parse_private_key(input: &str) -> Result<PrivateKeySigner, LocalSignerError> 
 #[tokio::main]
 async fn main() -> Result<(), ()> {
     let cmd = Command::new("filever")
+        .subcommand_required(true)
+        .arg_required_else_help(true)
         .bin_name("filever")
         .subcommand(
             Command::new("search")
@@ -259,9 +249,11 @@ async fn main() -> Result<(), ()> {
                 eprintln!("Missing uploader private key");
                 return Err(());
             }
+            let filepath: &PathBuf;
             let upload_data = match upload_matches.subcommand() {
                 Some(("file", file_matches)) => {
-                    if let Some(filepath) = file_matches.get_one::<PathBuf>("filepath") {
+                    if let Some(fp) = file_matches.get_one::<PathBuf>("filepath") {
+                        filepath = fp;
                         if let Ok(file) = File::open(filepath) {
                             let mut reader = BufReader::new(file);
                             let mut hasher = Keccak256::new();
@@ -297,10 +289,10 @@ async fn main() -> Result<(), ()> {
                 }
                 Some(("merkle", merkle_matches)) => {
                     match merkle_matches.get_one::<PathBuf>("filepath") {
-                        Some(filepath) => {
+                        Some(fp) => {
                             //TODO Add error printing for the different merklize_json errors
-
-                            let merkle_data = match merklize_json(filepath) {
+                            filepath = fp;
+                            let merkle_data = match merklize_json(filepath, &private_key) {
                                 Ok(data) => data,
                                 Err(_) => return Err(()),
                             };
@@ -331,8 +323,9 @@ async fn main() -> Result<(), ()> {
             let contract = FileRegister::new(contract_addr, provider.clone());
             let cost = match contract.getCost().call().await {
                 Ok(c) => c,
-                Err(_) => {
+                Err(e) => {
                     eprintln!("Failed getting the cost of the requested transaction");
+                    eprintln!("{e}");
                     return Err(());
                 }
             };
@@ -354,9 +347,9 @@ async fn main() -> Result<(), ()> {
                         }
                     }
                 }
-                UploadData::Merkle(merkle_data) => {
+                UploadData::Merkle(ref merkle_data) => {
                     match contract
-                        .uploadRoot(merkle_data.root)
+                        .uploadRoot(merkle_data.root.clone())
                         .value(cost)
                         .from(private_key.address())
                         .send()
@@ -371,7 +364,6 @@ async fn main() -> Result<(), ()> {
                     }
                 }
             };
-
             let receipt = match transaction.get_receipt().await {
                 Ok(r) => r,
                 Err(e) => {
@@ -379,7 +371,36 @@ async fn main() -> Result<(), ()> {
                     return Err(());
                 }
             };
+            let receipt_file_data = match upload_data {
+                UploadData::Merkle(merkle_data) => ReceiptFile::Merkle(MerkleFileData {
+                    root: merkle_data.root,
+                    contract_address: receipt
+                        .to
+                        .expect("Transaction should have a 'to' address for a contract call"),
+                    uploader_address: receipt.from,
+                    tx_hash: receipt.transaction_hash,
+                    leaves_strings: merkle_data.leaves_strings,
+                    leaves_bytes: merkle_data.leaves_bytes,
+                    salts: merkle_data.salts,
+                }),
+                UploadData::File(fixed_bytes) => ReceiptFile::File(FileFileData {
+                    hash: fixed_bytes,
+                    contract_address: receipt
+                        .to
+                        .expect("Transaction should have a 'to' address for a contract call"),
+                    uploader_address: receipt.from,
+                    tx_hash: receipt.transaction_hash,
+                }),
+            };
+            let receipt_path = match save_receipt_file(filepath, receipt_file_data) {
+                Ok(path) => path,
+                Err(e) => {
+                    eprintln!("Failed saving receipt file: {e}");
+                    return Err(());
+                }
+            };
             println!("Transaction confirmed: {}", receipt.transaction_hash());
+            println!("Receipt saved to {}", receipt_path.display());
         }
         Some(("proof", proof_matches)) => match proof_matches.subcommand() {
             Some(("verify", verify_matches)) => {}
@@ -390,9 +411,78 @@ async fn main() -> Result<(), ()> {
             }
         },
         Some((_, _)) => {
-            println!("rip");
+            println!("");
         }
-        None => todo!(),
+        None => eprintln!("No arguments provided"),
     }
     Ok(())
+}
+
+pub fn save_receipt_file(path: impl AsRef<Path>, file: ReceiptFile) -> io::Result<PathBuf> {
+    let path = path.as_ref();
+
+    let mut counter = 0;
+    let path_str = path.to_string_lossy();
+    let file_bytes = serde_json::to_vec_pretty(&file)?;
+    let mut candidate_str = format!("{path_str}.receipt.json");
+    let candidate = PathBuf::from(candidate_str);
+    match File::create_new(&candidate) {
+        Ok(mut file_path) => {
+            file_path.write_all(&file_bytes)?;
+            return Ok(candidate);
+        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            counter += 1;
+        }
+        Err(e) => return Err(e),
+    }
+    loop {
+        candidate_str = format!("{path_str}{counter}.receipt.json");
+        let candidate = PathBuf::from(candidate_str);
+        match File::create_new(&candidate) {
+            Ok(mut file_path) => {
+                file_path.write_all(&file_bytes)?;
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                counter += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+impl fmt::Debug for FileRegister::HashType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FileRegister::HashType::MerkleRoot => write!(f, "Merkle Root"),
+            FileRegister::HashType::RawFileHash => write!(f, "File Hash"),
+            FileRegister::HashType::__Invalid => write!(f, "Invalid"),
+        }
+    }
+}
+pub enum UploadData {
+    Merkle(MerkleData),
+    File(FixedBytes<32>),
+}
+#[derive(Serialize, Deserialize)]
+pub struct MerkleFileData {
+    pub root: FixedBytes<32>,
+    pub contract_address: Address,
+    pub uploader_address: Address,
+    pub tx_hash: FixedBytes<32>,
+    pub leaves_strings: Vec<String>,
+    pub leaves_bytes: Vec<FixedBytes<32>>,
+    pub salts: Vec<FixedBytes<32>>,
+}
+#[derive(Serialize, Deserialize)]
+pub struct FileFileData {
+    pub hash: FixedBytes<32>,
+    pub contract_address: Address,
+    pub uploader_address: Address,
+    pub tx_hash: FixedBytes<32>,
+}
+#[derive(Serialize, Deserialize)]
+pub enum ReceiptFile {
+    Merkle(MerkleFileData),
+    File(FileFileData),
 }
