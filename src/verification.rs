@@ -10,8 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     FileRegister::{self},
-    MerkleFileData, ReceiptFile,
-    json_parser::AlloyKeccak256,
+    core::{AlloyKeccak256, MerkleFileData, ReceiptFile},
 };
 pub static CONNECTION_STRING: &str = "http://127.0.0.1:8545";
 pub static CONTRACT_ADDRESS: Address = address!("0x5FbDB2315678afecb367f032d93F642f64180aa3");

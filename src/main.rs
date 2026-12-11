@@ -1,38 +1,35 @@
-use crate::file_io::{save_proof_file, save_proof_file_as, save_receipt_file};
-use std::{
-    fmt,
-    fs::File,
-    io::{self, BufRead, BufReader},
-    path::PathBuf,
-    str::FromStr,
+use crate::{
+    core::{FileRegister, UploadData},
+    file_io::{save_proof_file, save_proof_file_as, save_receipt_file},
+    search::Searcher,
+    upload::{hash_reader, submit_upload},
 };
+use std::str::FromStr;
+use std::{fs::File, io::BufReader, path::PathBuf};
 
 use alloy::{
     hex::FromHexError,
-    network::{EthereumWallet, ReceiptResponse},
-    primitives::{Address, B256, FixedBytes, Keccak256},
-    providers::{Provider, ProviderBuilder},
+    primitives::Address,
     signers::local::{LocalSignerError, PrivateKeySigner},
-    sol,
 };
 use clap::{
     Arg, ArgAction, Command, arg,
     builder::{RangedU64ValueParser, ValueParser},
     value_parser,
 };
-use serde::{Deserialize, Serialize};
 
 use crate::{
-    json_parser::{MerkleData, merklize_json},
+    json_parser::merklize_json,
     verification::{CONNECTION_STRING, CONTRACT_ADDRESS},
 };
+mod core;
+mod error;
 mod file_io;
 mod json_parser;
+mod merklization;
+mod search;
+mod upload;
 mod verification;
-sol!(
-    #[sol(rpc)]
-    "foundry/src/FileRegistry.sol"
-);
 fn parse_user_address(input: &str) -> Result<Address, FromHexError> {
     let clean_input = input.trim();
     Address::from_str(clean_input)
@@ -160,19 +157,21 @@ async fn main() -> Result<(), ()> {
     let matches = cmd.get_matches();
     match matches.subcommand() {
         Some(("search", search_matches)) => {
-            let provider = match ProviderBuilder::new().connect(CONNECTION_STRING).await {
-                Ok(p) => p,
-                Err(_) => {
-                    eprintln!("Couldn't connect to {CONNECTION_STRING}");
+            let mut searcher = match Searcher::new(CONNECTION_STRING, CONTRACT_ADDRESS).await {
+                Ok(s) => s,
+                Err(error::FileverError::TransportError(e)) => {
+                    eprintln!("{e}");
                     return Err(());
                 }
+                Err(_e) => {
+                    eprintln!("Need full error implementation");
+                    todo!()
+                }
             };
-            let contract = FileRegister::new(CONTRACT_ADDRESS, provider.clone());
-            let mut filter = contract.AnchorRecord_filter();
             if let Some(address) = search_matches.get_one::<String>("address") {
                 match parse_user_address(address) {
                     Ok(addr) => {
-                        filter = filter.topic1(addr);
+                        searcher.set_addr(addr);
                     }
                     Err(e) => {
                         match e {
@@ -190,20 +189,27 @@ async fn main() -> Result<(), ()> {
                 }
             }
             if let Some(from) = search_matches.get_one::<u64>("from-block") {
-                filter = filter.from_block(*from);
+                searcher.set_from_block(*from);
             } else {
-                filter = filter.from_block(0);
+                searcher.set_from_block(0);
             }
             if let Some(to) = search_matches.get_one::<u64>("to-block") {
-                filter = filter.to_block(*to);
+                searcher.set_to_block(*to);
             }
             let file_flag = search_matches.get_flag("file");
             let merkle_flag = search_matches.get_flag("merkle");
-            let logs = match contract.provider().get_logs(&filter.filter).await {
-                Ok(logs) => logs,
-                Err(_) => {
-                    println!("Failed sending request to provider");
-                    return Err(());
+            if file_flag == merkle_flag {
+                searcher.set_search_type(search::TypeToSearchFor::Both)
+            } else if file_flag {
+                searcher.set_search_type(search::TypeToSearchFor::FileOnly);
+            } else {
+                searcher.set_search_type(search::TypeToSearchFor::MerkleOnly);
+            }
+            let logs = match searcher.search().await {
+                Ok(l) => l,
+                Err(_e) => {
+                    eprintln!("Search failed! Please implement errors");
+                    todo!()
                 }
             };
 
@@ -211,21 +217,6 @@ async fn main() -> Result<(), ()> {
             for log in logs {
                 if let Ok(decoded) = log.log_decode::<FileRegister::AnchorRecord>() {
                     let anchor = decoded.inner.data;
-                    match anchor.recordType {
-                        FileRegister::HashType::MerkleRoot => {
-                            if file_flag && !merkle_flag {
-                                continue;
-                            }
-                        }
-                        FileRegister::HashType::RawFileHash => {
-                            if merkle_flag && !file_flag {
-                                continue;
-                            }
-                        }
-                        FileRegister::HashType::__Invalid => {
-                            continue; //Should never happen
-                        }
-                    }
                     if first {
                         first = false
                     } else {
@@ -266,23 +257,9 @@ async fn main() -> Result<(), ()> {
                     if let Some(fp) = file_matches.get_one::<PathBuf>("filepath") {
                         filepath = fp;
                         if let Ok(file) = File::open(filepath) {
-                            let mut reader = BufReader::new(file);
-                            let mut hasher = Keccak256::new();
-                            let hash_result: io::Result<B256> = (|| {
-                                loop {
-                                    match reader.fill_buf() {
-                                        Ok([]) => break,
-                                        Ok(chunk) => {
-                                            hasher.update(chunk);
-                                            let len = chunk.len();
-                                            reader.consume(len);
-                                        }
-                                        Err(e) => return Err(e),
-                                    }
-                                }
-                                Ok(hasher.finalize())
-                            })();
-                            match hash_result {
+                            let reader = BufReader::new(file);
+
+                            match hash_reader(reader) {
                                 Err(_) => {
                                     eprintln!("File read error");
                                     return Err(());
@@ -317,98 +294,29 @@ async fn main() -> Result<(), ()> {
                     return Err(());
                 }
             };
-            let wallet = EthereumWallet::from(private_key.clone());
-            let provider = match ProviderBuilder::new()
-                .wallet(wallet)
-                .connect(CONNECTION_STRING)
-                .await
+            let receipt_data = match submit_upload(
+                upload_data,
+                private_key,
+                CONNECTION_STRING,
+                CONTRACT_ADDRESS,
+            )
+            .await
             {
-                Ok(p) => p,
-                Err(_) => {
-                    eprintln!("Couldn't connect to {CONNECTION_STRING}");
-                    return Err(());
-                }
-            };
-            let contract = FileRegister::new(CONTRACT_ADDRESS, provider.clone());
-            let cost = match contract.getCost().call().await {
-                Ok(c) => c,
-                Err(e) => {
-                    eprintln!("Failed getting the cost of the requested transaction");
-                    eprintln!("{e}");
-                    return Err(());
-                }
-            };
-            println!("Signer addr: {}", private_key.address());
-            let transaction = match upload_data {
-                UploadData::File(file_hash) => {
-                    match contract
-                        .uploadHash(file_hash)
-                        .value(cost)
-                        .from(private_key.address())
-                        .send()
-                        .await
-                    {
-                        Ok(tx) => tx,
-                        Err(_) => {
-                            //TODO add better error handling here
-                            eprintln!("Transaction failed");
-                            return Err(());
-                        }
-                    }
-                }
-                UploadData::Merkle(ref merkle_data) => {
-                    match contract
-                        .uploadRoot(merkle_data.root.clone())
-                        .value(cost)
-                        .from(private_key.address())
-                        .send()
-                        .await
-                    {
-                        Ok(tx) => tx,
-                        Err(e) => {
-                            //TODO add better error handling here
-                            eprintln!("Transaction failed: {e}");
-                            return Err(());
-                        }
-                    }
-                }
-            };
-            let receipt = match transaction.get_receipt().await {
                 Ok(r) => r,
-                Err(e) => {
-                    eprintln!("Transaction failed while waiting for receipt: {e}");
-                    return Err(());
+                Err(_e) => {
+                    eprintln!("Failed submitting file upload");
+                    todo!();
                 }
             };
-            let receipt_file_data = match upload_data {
-                UploadData::Merkle(merkle_data) => ReceiptFile::Merkle(MerkleFileData {
-                    root: merkle_data.root,
-                    contract_address: receipt
-                        .to
-                        .expect("Transaction should have a 'to' address for a contract call"),
-                    uploader_address: receipt.from,
-                    tx_hash: receipt.transaction_hash,
-                    leaves_strings: merkle_data.leaves_strings,
-                    leaves_bytes: merkle_data.leaves_bytes,
-                    salts: merkle_data.salts,
-                }),
-                UploadData::File(fixed_bytes) => ReceiptFile::File(FileFileData {
-                    hash: fixed_bytes,
-                    contract_address: receipt
-                        .to
-                        .expect("Transaction should have a 'to' address for a contract call"),
-                    uploader_address: receipt.from,
-                    tx_hash: receipt.transaction_hash,
-                }),
-            };
-            let receipt_path = match save_receipt_file(filepath, receipt_file_data) {
+            let receipt_path = match save_receipt_file(filepath, receipt_data) {
                 Ok(path) => path,
                 Err(e) => {
                     eprintln!("Failed saving receipt file: {e}");
                     return Err(());
                 }
             };
-            println!("Transaction confirmed: {}", receipt.transaction_hash());
+
+            println!("Transaction confirmed: {}", receipt_data.transaction_hash());
             println!("Receipt saved to {}", receipt_path.display());
         }
         Some(("proof", proof_matches)) => match proof_matches.subcommand() {
@@ -472,40 +380,4 @@ async fn main() -> Result<(), ()> {
         None => eprintln!("No arguments provided"),
     }
     Ok(())
-}
-
-impl fmt::Debug for FileRegister::HashType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            FileRegister::HashType::MerkleRoot => write!(f, "Merkle Root"),
-            FileRegister::HashType::RawFileHash => write!(f, "File Hash"),
-            FileRegister::HashType::__Invalid => write!(f, "Invalid"),
-        }
-    }
-}
-pub enum UploadData {
-    Merkle(MerkleData),
-    File(FixedBytes<32>),
-}
-#[derive(Serialize, Deserialize)]
-pub struct MerkleFileData {
-    pub root: FixedBytes<32>,
-    pub contract_address: Address,
-    pub uploader_address: Address,
-    pub tx_hash: FixedBytes<32>,
-    pub leaves_strings: Vec<String>,
-    pub leaves_bytes: Vec<FixedBytes<32>>,
-    pub salts: Vec<FixedBytes<32>>,
-}
-#[derive(Serialize, Deserialize)]
-pub struct FileFileData {
-    pub hash: FixedBytes<32>,
-    pub contract_address: Address,
-    pub uploader_address: Address,
-    pub tx_hash: FixedBytes<32>,
-}
-#[derive(Serialize, Deserialize)]
-pub enum ReceiptFile {
-    Merkle(MerkleFileData),
-    File(FileFileData),
 }

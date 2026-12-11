@@ -2,12 +2,12 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::Path;
 
-use alloy::{
-    primitives::{B256, FixedBytes, Keccak256, keccak256},
-    signers::{SignerSync, local::PrivateKeySigner},
-};
-use rs_merkle::{Hasher, MerkleTree};
+use alloy::signers::local::PrivateKeySigner;
 use serde_json::Value;
+
+use crate::core::MerkleData;
+use crate::error::FileverError;
+use crate::merklization::merklize_items;
 
 pub enum JsonParserErrors {
     FileMustBeJson,
@@ -15,6 +15,7 @@ pub enum JsonParserErrors {
     FileReadFailure,
     SerializationError,
     SigningError,
+    RootCreationError,
 }
 
 pub fn merklize_json(
@@ -39,34 +40,12 @@ pub fn merklize_json(
     };
     let mut data = Vec::<String>::new();
     flatten_json(&json, String::new(), &mut data);
-    let master_seed = derive_doc_seed(signer, &data).map_err(|_| JsonParserErrors::SigningError)?;
 
-    let mut salts: Vec<FixedBytes<32>> = Vec::with_capacity(data.len());
-    let leaves: Vec<[u8; 32]> = data
-        .iter()
-        .enumerate()
-        .map(|(idx, item)| {
-            let salt = derive_leaf_salt(master_seed, idx as u64);
-            salts.push(salt);
-            let mut payload = Vec::with_capacity(item.len() + 32);
-            payload.extend_from_slice(item.as_bytes());
-            payload.extend_from_slice(salt.as_slice());
-            AlloyKeccak256::hash(&payload)
-        })
-        .collect();
-    let merkle_tree = MerkleTree::<AlloyKeccak256>::from_leaves(&leaves);
-    let root = match merkle_tree.root() {
-        Some(root) => root,
-        None => return Err(JsonParserErrors::SerializationError),
+    match merklize_items(&data, signer) {
+        Ok(md) => return Ok(md),
+        Err(FileverError::SignerError(_)) => return Err(JsonParserErrors::SigningError),
+        Err(_) => return Err(JsonParserErrors::RootCreationError),
     };
-    let merkle_data = MerkleData {
-        leaves_bytes: leaves.into_iter().map(FixedBytes::from).collect(),
-        leaves_strings: data,
-        salts,
-        root: FixedBytes::from(root),
-        tree: merkle_tree,
-    };
-    return Ok(merkle_data);
 }
 
 pub fn flatten_json(value: &Value, current_path: String, leaves: &mut Vec<String>) {
@@ -92,45 +71,4 @@ pub fn flatten_json(value: &Value, current_path: String, leaves: &mut Vec<String
             leaves.push(finalized_str);
         }
     }
-}
-
-pub struct MerkleData {
-    pub root: FixedBytes<32>,
-    pub leaves_strings: Vec<String>,
-    pub leaves_bytes: Vec<FixedBytes<32>>,
-    pub salts: Vec<FixedBytes<32>>,
-    pub tree: MerkleTree<AlloyKeccak256>,
-}
-
-#[derive(Clone)]
-pub struct AlloyKeccak256;
-impl Hasher for AlloyKeccak256 {
-    type Hash = [u8; 32];
-    fn hash(data: &[u8]) -> [u8; 32] {
-        keccak256(data).0
-    }
-}
-
-pub fn derive_doc_seed(
-    signer: &PrivateKeySigner,
-    leaves: &[String],
-) -> Result<B256, alloy::signers::Error> {
-    let mut doc_hasher = Keccak256::new();
-    for leaf in leaves {
-        doc_hasher.update((leaf.len() as u64).to_be_bytes());
-        doc_hasher.update(leaf.as_bytes());
-    }
-    let doc_fingerprint = doc_hasher.finalize();
-    let mut msg = Vec::from(b"filever-deterministic-salt-v1:");
-    msg.extend_from_slice(doc_fingerprint.as_slice());
-    let signature = signer.sign_message_sync(&msg)?;
-    Ok(keccak256(signature.as_bytes()))
-}
-
-pub fn derive_leaf_salt(master_seed: B256, index: u64) -> FixedBytes<32> {
-    let mut hasher = Keccak256::new();
-    hasher.update(b"filever-leaf-salt:");
-    hasher.update(master_seed.as_slice());
-    hasher.update(index.to_be_bytes());
-    hasher.finalize()
 }
