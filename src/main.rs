@@ -1,15 +1,16 @@
+use crate::file_io::{save_proof_file, save_proof_file_as, save_receipt_file};
 use std::{
     fmt,
     fs::File,
-    io::{self, BufRead, BufReader, ErrorKind, Write},
-    path::{Path, PathBuf},
+    io::{self, BufRead, BufReader},
+    path::PathBuf,
     str::FromStr,
 };
 
 use alloy::{
     hex::FromHexError,
     network::{EthereumWallet, ReceiptResponse},
-    primitives::{Address, B256, FixedBytes, Keccak256, address},
+    primitives::{Address, B256, FixedBytes, Keccak256},
     providers::{Provider, ProviderBuilder},
     signers::local::{LocalSignerError, PrivateKeySigner},
     sol,
@@ -21,14 +22,17 @@ use clap::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::json_parser::{MerkleData, merklize_json};
+use crate::{
+    json_parser::{MerkleData, merklize_json},
+    verification::{CONNECTION_STRING, CONTRACT_ADDRESS},
+};
+mod file_io;
 mod json_parser;
 mod verification;
 sol!(
     #[sol(rpc)]
     "foundry/src/FileRegistry.sol"
 );
-
 fn parse_user_address(input: &str) -> Result<Address, FromHexError> {
     let clean_input = input.trim();
     Address::from_str(clean_input)
@@ -117,6 +121,7 @@ async fn main() -> Result<(), ()> {
                             .short('f')
                             .long("file")
                             .required(true)
+                            .value_parser(ValueParser::path_buf())
                             .help("Proof file to verify"),
                     ),
                 )
@@ -127,36 +132,42 @@ async fn main() -> Result<(), ()> {
                                 .short('f')
                                 .long("file")
                                 .required(true)
-                                .help("File from which to generate proof"),
+                                .help("File from which to generate proof")
+                                .value_parser(ValueParser::path_buf()),
                         )
                         .arg(
-                            Arg::new("target")
-                                .short('t')
-                                .long("target")
+                            Arg::new("indices")
+                                .short('i')
+                                .long("indices")
                                 .required(true)
-                                .help("Key to create the proof on"),
+                                .num_args(1..)
+                                .value_delimiter(',')
+                                .value_parser(RangedU64ValueParser::<u64>::new())
+                                .help(
+                                    "Indicies to create the proof on (e.g. -i 1 2 3 or -i 1,2,3 )",
+                                ),
                         )
                         .arg(
                             Arg::new("out")
                                 .short('o')
                                 .long("out")
-                                .help("File to output the proof into"),
+                                .help("File to output the proof into")
+                                .required(false)
+                                .value_parser(ValueParser::path_buf()),
                         ),
                 ),
         );
     let matches = cmd.get_matches();
     match matches.subcommand() {
         Some(("search", search_matches)) => {
-            let connection_string = "http://127.0.0.1:8545";
-            let provider = match ProviderBuilder::new().connect(connection_string).await {
+            let provider = match ProviderBuilder::new().connect(CONNECTION_STRING).await {
                 Ok(p) => p,
                 Err(_) => {
-                    eprintln!("Couldn't connect to {connection_string}");
+                    eprintln!("Couldn't connect to {CONNECTION_STRING}");
                     return Err(());
                 }
             };
-            let contract_addr: Address = address!("0x5FbDB2315678afecb367f032d93F642f64180aa3");
-            let contract = FileRegister::new(contract_addr, provider.clone());
+            let contract = FileRegister::new(CONTRACT_ADDRESS, provider.clone());
             let mut filter = contract.AnchorRecord_filter();
             if let Some(address) = search_matches.get_one::<String>("address") {
                 match parse_user_address(address) {
@@ -306,21 +317,19 @@ async fn main() -> Result<(), ()> {
                     return Err(());
                 }
             };
-            let connection_string = "http://127.0.0.1:8545";
             let wallet = EthereumWallet::from(private_key.clone());
             let provider = match ProviderBuilder::new()
                 .wallet(wallet)
-                .connect(connection_string)
+                .connect(CONNECTION_STRING)
                 .await
             {
                 Ok(p) => p,
                 Err(_) => {
-                    eprintln!("Couldn't connect to {connection_string}");
+                    eprintln!("Couldn't connect to {CONNECTION_STRING}");
                     return Err(());
                 }
             };
-            let contract_addr: Address = address!("0x5FbDB2315678afecb367f032d93F642f64180aa3");
-            let contract = FileRegister::new(contract_addr, provider.clone());
+            let contract = FileRegister::new(CONTRACT_ADDRESS, provider.clone());
             let cost = match contract.getCost().call().await {
                 Ok(c) => c,
                 Err(e) => {
@@ -403,8 +412,55 @@ async fn main() -> Result<(), ()> {
             println!("Receipt saved to {}", receipt_path.display());
         }
         Some(("proof", proof_matches)) => match proof_matches.subcommand() {
-            Some(("verify", verify_matches)) => {}
-            Some(("generate", generate_matches)) => {}
+            Some(("verify", verify_matches)) => {
+                let proof_path = verify_matches
+                    .get_one::<PathBuf>("file")
+                    .expect("file argument is required for verification");
+                match verification::verify_proof_file(proof_path).await {
+                    Ok(disclosed_leaves) => {
+                        println!("Proof verified successfully!!");
+                        println!("----------------------------------------------------");
+                        for leaf in disclosed_leaves {
+                            println!("[Index {}] {}", leaf.index, leaf.data);
+                        }
+                    }
+                    Err(_e) => {
+                        eprintln!("Failed to verify!");
+                        todo!();
+                    }
+                }
+            }
+            Some(("generate", generate_matches)) => {
+                let receipt_path = generate_matches
+                    .get_one::<PathBuf>("file")
+                    .expect("file argument is required for proof generation");
+                let mut indices: Vec<u64> = generate_matches
+                    .get_many::<u64>("indices")
+                    .expect("Must add indices for proof to be generated")
+                    .copied()
+                    .collect();
+                indices.sort_unstable();
+                indices.dedup();
+                let proof_file = match verification::generate_proof_file(receipt_path, indices) {
+                    Ok(pf) => pf,
+                    Err(_e) => {
+                        eprintln!("Failed to generate proof: #TODO: ADD ERROR PRINTING");
+                        todo!();
+                    }
+                };
+                match match generate_matches.get_one::<PathBuf>("out") {
+                    Some(path) => save_proof_file_as(proof_file, path),
+                    None => save_proof_file(receipt_path, proof_file),
+                } {
+                    Ok(saved_path) => {
+                        println!("Saved proof to: {}", saved_path.display());
+                    }
+                    Err(_e) => {
+                        eprintln!("Saving proof failed");
+                        todo!();
+                    }
+                };
+            }
             Some((_, _)) | None => {
                 eprintln!("proof must be followed by subcommand verify or generate");
                 return Err(());
@@ -418,39 +474,6 @@ async fn main() -> Result<(), ()> {
     Ok(())
 }
 
-pub fn save_receipt_file(path: impl AsRef<Path>, file: ReceiptFile) -> io::Result<PathBuf> {
-    let path = path.as_ref();
-
-    let mut counter = 0;
-    let path_str = path.to_string_lossy();
-    let file_bytes = serde_json::to_vec_pretty(&file)?;
-    let mut candidate_str = format!("{path_str}.receipt.json");
-    let candidate = PathBuf::from(candidate_str);
-    match File::create_new(&candidate) {
-        Ok(mut file_path) => {
-            file_path.write_all(&file_bytes)?;
-            return Ok(candidate);
-        }
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-            counter += 1;
-        }
-        Err(e) => return Err(e),
-    }
-    loop {
-        candidate_str = format!("{path_str}{counter}.receipt.json");
-        let candidate = PathBuf::from(candidate_str);
-        match File::create_new(&candidate) {
-            Ok(mut file_path) => {
-                file_path.write_all(&file_bytes)?;
-                return Ok(candidate);
-            }
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                counter += 1;
-            }
-            Err(e) => return Err(e),
-        }
-    }
-}
 impl fmt::Debug for FileRegister::HashType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
