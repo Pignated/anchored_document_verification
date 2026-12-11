@@ -24,7 +24,7 @@ pub fn hash_reader<R: Read>(mut reader: R) -> io::Result<B256> {
         if bytes_read == 0 {
             break;
         }
-        hasher.update(buffer);
+        hasher.update(&buffer[..bytes_read]);
     }
     return Ok(hasher.finalize());
 }
